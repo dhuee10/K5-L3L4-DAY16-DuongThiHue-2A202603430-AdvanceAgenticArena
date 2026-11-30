@@ -70,7 +70,11 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._text import observed_source, seen
 from harness.middleware import Middleware
+
+JOINERS = (" và ", "; ", ", nhưng ", " nhưng ")
+ABSTAIN_ANSWER = "Không đủ căn cứ trong các tài liệu đã đọc để trả lời câu hỏi này."
 
 
 class Critic(Middleware):
@@ -78,17 +82,44 @@ class Critic(Middleware):
 
     name = "critic"
 
+    @staticmethod
+    def _split(ctx, text: str):
+        """Cut a spliced claim at the model's own joiner, if one cut works:
+        both halves observed, on one line each, from two different docs."""
+        for joiner in JOINERS:
+            start = 0
+            while (i := text.find(joiner, start)) != -1:
+                left, right = text[:i], text[i + len(joiner):]
+                a, b = observed_source(ctx, left), observed_source(ctx, right)
+                if a and b and a != b:
+                    return [{"text": left, "doc_id": a}, {"text": right, "doc_id": b}]
+                start = i + 1
+        return None
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            claims = []
+        kept, dropped, split = [], 0, False
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                dropped += 1
+                continue
+            if seen(ctx, claim["text"]):
+                kept.append(claim)  # supported; doc_id is citation_checker's job
+                continue
+            halves = self._split(ctx, claim["text"])
+            if halves:
+                kept.extend(halves)
+                split = True
+            else:
+                dropped += 1
+        ctx.state["critic_dropped"] = dropped
+        report["claims"] = kept
+        report["citations"] = sorted({c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str)})
+        if split:
+            report["abstain"] = True
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = ABSTAIN_ANSWER
+        return report
